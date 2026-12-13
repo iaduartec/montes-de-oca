@@ -7,7 +7,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-import bpy
+try:
+    import bpy
+except ModuleNotFoundError:
+    # Geometry authoring stays available to the headless GLB exporter. Only
+    # MeshBatch.create_object and the scene/export entrypoints need Blender.
+    bpy = None
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'assets/environment/focal-sites/sites.json'
@@ -95,6 +100,8 @@ class MeshBatch:
             self.face([left[i], left[j], right[j], right[i]], color)
 
     def create_object(self, name, collection):
+        if bpy is None:
+            return HeadlessMeshObject(name, self)
         mesh = bpy.data.meshes.new(f'{name}:mesh')
         mesh.from_pydata(self.vertices, [], self.faces)
         mesh.update()
@@ -115,6 +122,19 @@ class MeshBatch:
         obj['draw_call_budget'] = 1
         obj['reconstruction'] = 'stylized low-poly approximation'
         return obj
+
+
+class HeadlessMeshObject:
+    """Small MeshBatch-compatible result used by the deterministic GLB writer."""
+    def __init__(self, name, batch):
+        self.name = name
+        self.batch = batch
+        self.metadata = {}
+        self.dimensions = type('Dimensions', (), {'z': max(v[2] for v in batch.vertices) - min(v[2] for v in batch.vertices)})()
+        self.triangles = sum(len(face) - 2 for face in batch.faces)
+
+    def __setitem__(self, key, value):
+        self.metadata[key] = value
 
 
 def load_json(path):
@@ -221,6 +241,21 @@ def add_window_y(batch, cx, y, sill, width=1.25, height=1.55):
                 (cx + 0.035, y - 0.025, top - 0.12), (cx - 0.035, y - 0.025, top - 0.12)], STONE_SHADE)
 
 
+def add_window_x(batch, x, cy, sill, width=1.1, height=1.7):
+    """Rectangular high window on an east/west vertical facade."""
+    half = width / 2
+    low, high = cy - half, cy + half
+    top = sill + height
+    batch.face([(x, low + 0.1, sill + 0.1), (x, low + 0.1, top - 0.1),
+                (x, high - 0.1, top - 0.1), (x, high - 0.1, sill + 0.1)], DARK)
+    for a, b, c, d in [
+        (low, low + 0.1, sill, top), (high - 0.1, high, sill, top),
+        (low, high, top - 0.1, top), (low - 0.1, high + 0.1, sill - 0.08, sill),
+    ]:
+        batch.face([(x + 0.015, a, c), (x + 0.015, a, d),
+                    (x + 0.015, b, d), (x + 0.015, b, c)], STONE_LIGHT)
+
+
 def add_portal_y(batch, cx, y, width=2.2, height=2.9):
     """Stone portal and timber door on the visible gable end."""
     left, right = cx - width / 2, cx + width / 2
@@ -280,33 +315,54 @@ def make_church(building, collection):
     ymin = min(p[1] for p in points)
     ymax = max(p[1] for p in points)
     batch = MeshBatch()
-    # OSM footprint and the existing type-derived wall estimate remain authoritative.
-    add_polygon_walls(batch, points, 5.8)
-    # PNOA 2023 shows crossing ridges: the north-south nave meets the east-west
-    # transept. The photograph is used only for the low-poly visual read; no
-    # photographic pixels or unverified façade dimensions are carried over.
+    # Preserve the actual stepped OSM outline. The rear reference supports a
+    # higher eastern sanctuary, central nave and lower secondary western bodies.
+    # These heights are photo-informed proportions, not a measured survey.
     center_x = (xmin + xmax) / 2
     center_y = (ymin + ymax) / 2
-    nave_half_width = min(7.2, (xmax - xmin) * 0.23)
-    transept_half_depth = min(6.0, (ymax - ymin) * 0.27)
-    roof_eaves = 6.05
-    roof_ridge = 8.75
-    add_gable_roof_north_south(
-        batch, center_x - nave_half_width, center_x + nave_half_width,
-        ymin + 0.8, ymax - 0.8, roof_eaves, roof_ridge, ROOF,
-    )
-    add_gable_roof(
-        batch, xmin + 0.8, xmax - 0.8,
-        center_y - transept_half_depth, center_y + transept_half_depth,
-        roof_eaves, roof_ridge, ROOF_SHADE,
-    )
-    add_gable_end_y(batch, ymin + 0.8, center_x - nave_half_width, center_x + nave_half_width, roof_eaves, roof_ridge, ROOF)
-    add_gable_end_y(batch, ymax - 0.8, center_x - nave_half_width, center_x + nave_half_width, roof_eaves, roof_ridge, ROOF_LIGHT)
-    add_gable_end_x(batch, xmin + 0.8, center_y - transept_half_depth, center_y + transept_half_depth, roof_eaves, roof_ridge, ROOF_SHADE)
-    add_gable_end_x(batch, xmax - 0.8, center_y - transept_half_depth, center_y + transept_half_depth, roof_eaves, roof_ridge, ROOF)
+    east_x = xmax - 8.4
+    body_top = 6.3
+    nave_half_width = 7.2
+    transept_half_depth = 6.0
+
+    def nave_roof(x, y):
+        main = 6.5 + 2.3 * max(0.0, 1.0 - abs(x - center_x) / nave_half_width)
+        cross = 6.1 + 2.0 * max(0.0, 1.0 - abs(y - center_y) / transept_half_depth)
+        return max(main, cross)
+
+    def sanctuary_roof(x, y):
+        mid = (east_x + xmax) / 2
+        return 8.1 + 1.65 * max(0.0, 1.0 - abs(x - mid) / ((xmax - east_x) / 2))
+
+    # Two independent outline-clipped bodies explain the height step; roofs
+    # cover every part of their footprints. No rectangular box fills OSM recesses.
+    zones = [(clip_polygon_to_rect(points, xmin, east_x, ymin, ymax), nave_roof),
+             (clip_polygon_to_rect(points, east_x, xmax, ymin, ymax), sanctuary_roof)]
+    for ring, roof_height in zones:
+        for i, a in enumerate(ring):
+            b = ring[(i + 1) % len(ring)]
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            count = max(1, math.ceil(length))
+            for k in range(count):
+                t0, t1 = k / count, (k + 1) / count
+                x0, y0 = a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0
+                x1, y1 = a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1
+                h0, h1 = roof_height(x0, y0), roof_height(x1, y1)
+                batch.face([(x0, y0, 0), (x1, y1, 0), (x1, y1, h1), (x0, y0, h0)], STONE)
+                batch.face([(x0, y0, h0-.16), (x1, y1, h1-.16),
+                            (x1, y1, h1), (x0, y0, h0)], STONE_LIGHT)
+        # One-metre cells are clipped to the footprint. Adjacent vertices use
+        # the identical roof function, so neither crossing nor annex has a gap.
+        for gx in range(math.floor(min(p[0] for p in ring)), math.ceil(max(p[0] for p in ring))):
+            for gy in range(math.floor(min(p[1] for p in ring)), math.ceil(max(p[1] for p in ring))):
+                cell = clip_polygon_to_rect(ring, gx, gx+1, gy, gy+1)
+                if len(cell) < 3 or polygon_area(cell) < 1e-7:
+                    continue
+                for tri in triangulate_simple_polygon(cell):
+                    batch.face([(cell[j][0], cell[j][1], roof_height(*cell[j])+.035) for j in tri], ROOF)
 
     # Broad stone courses and a quiet cornice break up the uninterrupted wall.
-    for h in (0.38, 5.55):
+    for h in (0.38, body_top - 0.25):
         for i, (x0, y0) in enumerate(points):
             x1, y1 = points[(i + 1) % len(points)]
             batch.face([(x0, y0, h), (x1, y1, h), (x1, y1, h + 0.12), (x0, y0, h + 0.12)], STONE_LIGHT if i % 2 else STONE)
@@ -384,13 +440,50 @@ def make_church(building, collection):
         batch.box(tx + math.sin(a) * 0.49, clock_y + 0.055, clock_z + math.cos(a) * 0.49,
                   0.055, 0.025, 0.055, DARK)
 
-    # Readable church portal, windows and shallow dressed-stone joints on the
-    # north gable captured by the fixed game camera.
-    gable_y = ymax + 0.05
-    add_stone_course_relief(batch, xmin + 9.0, xmax - 0.8, gable_y - 0.015)
-    add_portal_y(batch, center_x + 4.2, gable_y + 0.035, width=2.25, height=2.9)
-    add_window_y(batch, center_x - 5.8, gable_y + 0.035, 2.15, width=1.25, height=1.55)
-    add_window_y(batch, center_x + 10.1, gable_y + 0.035, 2.15, width=1.25, height=1.55)
+    # Project openings onto the actual OSM exterior, including the slight
+    # oblique north/east walls. A constant x/y plane leaves frames floating
+    # away from the irregular footprint, especially at its north setbacks.
+    def boundary_at(value, along_axis, output_axis):
+        intersections = []
+        for i, a in enumerate(points):
+            b = points[(i + 1) % len(points)]
+            lo, hi = sorted((a[along_axis], b[along_axis]))
+            if not lo - 1e-7 <= value <= hi + 1e-7:
+                continue
+            if abs(b[along_axis] - a[along_axis]) < 1e-8:
+                intersections.append(max(a[output_axis], b[output_axis]))
+            else:
+                t = (value - a[along_axis]) / (b[along_axis] - a[along_axis])
+                intersections.append(a[output_axis] + (b[output_axis] - a[output_axis]) * t)
+        if not intersections:
+            raise ValueError('church facade detail extends outside its mapped outline')
+        return max(intersections)
+
+    def merge_detail(detail, east=False):
+        for indices, color in zip(detail.faces, detail.colors):
+            mapped = []
+            for index in indices:
+                x, y, z = detail.vertices[index]
+                if east:
+                    mapped.append((boundary_at(y, 1, 0) + x, y, z))
+                else:
+                    mapped.append((x, boundary_at(x, 0, 1) + y, z))
+            batch.face(mapped, color)
+
+    north_detail = MeshBatch()
+    add_portal_y(north_detail, center_x + 4.2, 0.06, width=2.25, height=2.9)
+    add_window_y(north_detail, center_x - 5.8, 0.06, 2.15, width=1.25, height=1.55)
+    add_window_y(north_detail, center_x + 10.1, 0.06, 2.15, width=1.25, height=1.55)
+    merge_detail(north_detail)
+    east_detail = MeshBatch()
+    add_window_x(east_detail, 0.06, center_y - 1.5, 5.0, width=1.1, height=1.7)
+    merge_detail(east_detail, east=True)
+    # Dress actual extreme outline corners; no bbox-corner stones outside it.
+    corners = {min(points, key=lambda p: p[0]), max(points, key=lambda p: p[0]),
+               min(points, key=lambda p: p[1]), max(points, key=lambda p: p[1])}
+    for x, y in sorted(corners):
+        for z in (0.7, 2.2, 3.7, 5.2):
+            batch.box(x, y, z, 0.22, 0.22, 0.82, STONE_LIGHT)
 
     obj = batch.create_object('focal:church', collection)
     obj['osm_way_id'] = 90614388
@@ -398,7 +491,7 @@ def make_church(building, collection):
     obj['height_source'] = 'type-derived from four floors; not LiDAR; tower silhouette rises beyond this reference as a photo-informed approximation'
     obj['tower_height_note'] = 'tower apex is a visual proportion, not a measured height'
     obj['footprint_source'] = 'public/village/buildings.json'
-    obj['photo_reference'] = 'Gerd Eichmann, CC BY-SA 4.0; user-provided fotos/Iglesia_plaza.jpg (author, license and date unknown)'
+    obj['photo_reference'] = 'user-provided iglesia-trasera.jpg (author, license and date unknown); visual reference only'
     obj['roof_evidence'] = 'PNOA MA 2023: crossed N-S nave and E-W transept ridges'
     obj['reconstruction_note'] = 'Tower height and details are stylized visual interpretation; no photo pixels included'
     return obj, anchor

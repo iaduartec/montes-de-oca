@@ -23,7 +23,7 @@ export function createRenderedRoadSurface(terrain: RoadTerrain, bands: readonly 
     indices: ArrayLike<number>;
     roles: ArrayLike<number>;
     stations?: readonly {x:number;z:number;dx:number;dz:number}[];
-}[]): RoadSurfaceSampler {
+}[], options: { readonly includeSteepFaces?: boolean } = {}): RoadSurfaceSampler {
     const cells = new Map<string, {
         band: typeof bands[number];
         a: number;
@@ -68,7 +68,7 @@ export function createRenderedRoadSurface(terrain: RoadTerrain, bands: readonly 
             // pavement facet. Ignore it for contact and diagnostics so a road
             // crossing cannot inject a false wall normal into the vehicle.
             const minSupportY = band.class === 'ROAD' ? 0.95 : band.class === 'TRACK' ? 0.9 : 0.85;
-            if (normal.y < minSupportY)
+            if (!options.includeSteepFaces && normal.y < minSupportY)
                 continue;
             const tx = 0, tz = 1;
             best = { height, normal, class: band.class, bridge: band.roles[a] === 2, skirt: [a,b,c].some(v=>band.roles[v]===1), longitudinalSlope: -(normal.x * tx + normal.z * tz) / normal.y, crossSlope: (normal.x * tz - normal.z * tx) / normal.y };

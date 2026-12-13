@@ -1,5 +1,21 @@
 # Hitos singulares del pueblo
 
+## Estado actual de la iglesia (14-10-2026)
+
+El lateral se reconstruyó usando `iglesia-trasera.jpg` como referencia de forma, sin incorporar sus píxeles al juego. El santuario oriental y la nave se recortan a la huella OSM; se mantienen ancla y torre de 22,04 m. Los detalles y alturas son aproximaciones visuales.
+
+La iglesia se regenera ahora con `python3 scripts/environment/build_church_headless.py`; `--check` compara GLB y su entrada del manifiesto. Este exportador usa la misma función `make_church` del builder focal, normales planas, vértices compartidos, colores lineales cuantizados e índices compactos. No necesita Blender ni una dependencia de runtime. El `.blend` conservado contiene la versión anterior de la iglesia: **no representa la geometría actual**. El check Blender del conjunto histórico no sustituye al nuevo check de iglesia.
+
+Valores actuales: iglesia **147 924 B / 3 390 triángulos**, plaza **119 344 B / 2 430 triángulos**, presa **12 332 B / 174 triángulos**. Incluyendo Oca, el conjunto tiene **449 500 B / 8 640 triángulos**, por debajo de 600 KiB y 20 000 triángulos.
+
+La iglesia utiliza tres grupos PBR dentro de una malla; las superficies y el mobiliario próximos se agrupan en tres mallas estáticas. Las texturas `RawTexture` de mampostería se comparten explícitamente con el muro: clonarlas por serialización produce texturas vacías. La terraza, plataformas y pavimento de plaza publican soporte físico; iglesia, casas, muros, barandillas, contenedores y farolas tienen una guarda de obstáculos limitada al recinto. La física de vehículos conserva sus integradores.
+
+Diagnóstico, decisiones, capturas y validación: [CHURCH_REAR_RECONSTRUCTION.md](CHURCH_REAR_RECONSTRUCTION.md).
+
+## Registro histórico del conjunto original
+
+Los apartados siguientes describen entregas anteriores; sus tamaños, herramientas y límites no sustituyen al estado actual indicado arriba.
+
 ## Alcance y procedencia
 
 El paquete cubre la Iglesia de Santiago Apóstol, La Plaza y la Presa de Alba. Los modelos son reconstrucciones low-poly estilizadas; no son levantamientos arquitectónicos. La iglesia usa la huella OSM way `90614388`; sus 12,8 m proceden de la etiqueta de cuatro plantas, no de una medición LiDAR. La plaza referencia OSM ways `645040295` (polígono peatonal) y `741760074` (calle existente). La presa usa way `168459142` y conserva anchura, base, coronación y la polilínea de coronación del `public/water/water.json` versionado.

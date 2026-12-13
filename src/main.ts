@@ -13,6 +13,8 @@ import { auditVerticalDatum, loadTerrain, type WorldTerrain } from './terrain';
 import { gridExtent } from './heightfield';
 import { loadWater, type Water, type WaterStats } from './environment/water';
 import { loadVillage, type VillageStats } from './environment/village';
+import type { RoadSurfaceSampler } from './world/road-surface';
+import type { createChurchCollision } from './environment/church-collision';
 import { loadVillageLandmarks, type VillageLandmarks } from './environment/village-landmarks';
 import { loadVillageNpcs, type VillageNpcStats, type VillageNpcs } from './environment/village-npcs';
 import { VILLAGE_ROAD_CLEARANCE_QUERY_RADIUS_M } from './environment/roof-clearance';
@@ -328,7 +330,7 @@ interface DebugApi {
     calado(): number;
   } | null;
   /** El pueblo low-poly cargado (FASE E). `null` con `?pueblo=0`. */
-  village: { stats(): VillageStats } | null;
+  village: { stats(): VillageStats; surfaceAt(x:number,z:number): ReturnType<RoadSurfaceSampler['sampleAt']>; blockedAt(x:number,z:number,y:number,radius?:number):boolean } | null;
   /** Los peatones animados del pueblo. `null` con `?pueblo=0` o si falla el GLB. */
   villageNpcs: { stats(): VillageNpcStats } | null;
   /** La vegetación procedural cargada (FASE D). `null` con `?vegetation=0`. */
@@ -567,7 +569,7 @@ async function bootstrap(): Promise<void> {
         (objective?.interactable.radiusM ?? FIRST_ROUTE.targetClearRadiusM) +
         Math.max(target.bodySize.lengthM, target.bodySize.widthM) / 2;
       if (Math.hypot(pose.x - FIRST_ROUTE.target.x, pose.z - FIRST_ROUTE.target.z) < blockedRadius) return false;
-      return Number.isFinite(terrain.heightAt(pose.x, pose.z));
+      return Number.isFinite(terrain.heightAt(pose.x, pose.z)) && !churchCollision?.blockedAt(pose.x,pose.z,drivingHeightAt(pose.x,pose.z),target.bodySize.widthM/2);
     },
     waterSafe: (target, pose) => {
       if (!water) return true;
@@ -578,7 +580,7 @@ async function bootstrap(): Promise<void> {
       const sideZ = pose.z - Math.sin(pose.yaw) * target.exitOffsetM;
       const height = drivingHeightAt(sideX, sideZ);
       const normal = drivingNormalAt(sideX, sideZ);
-      if (!Number.isFinite(height) || !Number.isFinite(normal.y) || normal.y < 0.5) return false;
+      if (!Number.isFinite(height) || !Number.isFinite(normal.y) || normal.y < 0.5 || churchCollision?.blockedAt(sideX,sideZ,height,.3)) return false;
       return !water || drivingWaterDepthAt(sideX, sideZ) === 0;
     },
     create: createActor,
@@ -655,10 +657,14 @@ async function bootstrap(): Promise<void> {
   const drapeParam = params.get('drape');
   const roadsEnabled = drapeParam === null || !(drapeParam === '0' || drapeParam.toLowerCase() === 'false');
   let roads: RoadNetwork | null = null;
+  let villageSurface: RoadSurfaceSampler | null = null;
+  let churchCollision: ReturnType<typeof createChurchCollision> | null = null;
   // Contacts and rendered pavement use the same final triangles. Off-road stays MDT.
-  const drivingHeightAt = (x: number, z: number): number => roads?.surface.heightAt(x, z) ?? terrain.heightAt(x, z);
-  const drivingNormalAt = (x: number, z: number, out?: Vector3): Vector3 =>
-    roads?.surface.normalAt(x, z, out) ?? terrain.normalAt(x, z, out);
+  const drivingHeightAt = (x: number, z: number): number => villageSurface?.sampleAt(x,z)?.height ?? landmarks?.plazaSurface?.sampleAt(x,z)?.height ?? roads?.surface.heightAt(x, z) ?? terrain.heightAt(x, z);
+  const drivingNormalAt = (x: number, z: number, out?: Vector3): Vector3 => {
+    const normal=villageSurface?.sampleAt(x,z)?.normal ?? landmarks?.plazaSurface?.sampleAt(x,z)?.normal ?? roads?.surface.normalAt(x, z) ?? terrain.normalAt(x, z);
+    return out?out.copyFrom(normal):normal;
+  };
   const drivingWaterDepthAt = (x: number, z: number): number =>
     water?.contactDepthAt(x, z, drivingHeightAt(x, z)) ?? 0;
   const drivingMuddyAt = (x: number, z: number): boolean => {
@@ -670,6 +676,7 @@ async function bootstrap(): Promise<void> {
 
   /** Stats del pueblo cargado (FASE E), para la API de depuración. */
   let villageStats: VillageStats | null = null;
+  let disposeVillage: (()=>void) | null = null;
   let villageNpcs: VillageNpcs | null = null;
   let landmarks: VillageLandmarks | null = null;
   const landmarksEnabled = params.get('landmarks') !== '0';
@@ -732,6 +739,7 @@ async function bootstrap(): Promise<void> {
   }
 
   surfaceAt = createSurfaceResolver(roads?.mapLines() ?? [], (x, z) => {
+    if (villageSurface?.sampleAt(x,z)||landmarks?.plazaSurface?.sampleAt(x,z)) return 'ROCK';
     // A shallow mapped water contact provides a wet response; ROCK remains
     // available for authored areas rather than inferred from elevation/color.
     const depth = drivingWaterDepthAt(x, z);
@@ -764,9 +772,13 @@ async function bootstrap(): Promise<void> {
       keepClearRadiusM: 12,
       roadClearance,
       mappedWallsUrl: publicUrl('/village/mapped-walls.json'),
+      roadHeightAt: (x,z)=>roads?.surface.heightAt(x,z) ?? terrain.heightAt(x,z),
       facadeRoute: { points: routePrefixToEndpoint(FIRST_ROUTE.polyline, FIRST_ROUTE.trackEntry), radiusM: 28 },
     });
     villageStats = village.stats;
+    disposeVillage = village.dispose;
+    villageSurface = village.surface;
+    churchCollision = village.collision;
     // El módulo ya loguea sus propias cifras al cargar: no se duplican acá.
     try {
       villageNpcs = await loadVillageNpcs(scene, { ...terrain, heightAt: drivingHeightAt, normalAt: drivingNormalAt }, publicUrl('/characters/field-player.glb'), {
@@ -1069,10 +1081,11 @@ async function bootstrap(): Promise<void> {
       ...(player ? player.root.getChildMeshes() : []),
       ...(villageNpcs?.shadowCasters ?? []),
       ...(objective ? objective.root.getChildMeshes() : []),
+      ...scene.meshes.filter(mesh=>mesh.name==='hito:iglesia'||mesh.name==='church:street-furniture'),
     ],
     // Road meshes and terrain receive shadows, so the 4x4 remains grounded while
     // crossing from one surface to the other. Vehicle panels remain unshadowed.
-    shadowReceivers: [...terrain.meshes, ...(roads?.meshes ?? [])],
+    shadowReceivers: [...terrain.meshes, ...(roads?.meshes ?? []),...scene.meshes.filter(mesh=>mesh.name==='hito:iglesia'||mesh.name.startsWith('church:'))],
   });
   atmosphere = atmosphereBuilt;
 
@@ -1117,7 +1130,8 @@ async function bootstrap(): Promise<void> {
       mesh.name.startsWith('pueblo:cuerpo:') ||
       mesh.name.startsWith('pueblo:tejado:') ||
       mesh.name === 'pueblo:detalle' ||
-      mesh.name === 'pueblo:piloto:casas'
+      mesh.name === 'pueblo:piloto:casas' ||
+      mesh.name === 'hito:iglesia' || mesh.name === 'church:retaining-walls' || mesh.name === 'church:street-furniture'
     ),
   ));
   const cameraHit = (from: Vector3, to: Vector3) => {
@@ -1375,6 +1389,27 @@ async function bootstrap(): Promise<void> {
    * misión se actualizara sólo dentro del render loop, un paso determinista mediría un
    * mundo que no avanzó y el arnés estaría midiendo otra cosa que el juego.
    */
+  const guardChurchVehicle = (active: VehicleActor, previous: {x:number;z:number;y:number;yaw:number}): void => {
+    if(!churchCollision) return;
+    const radius=active.bodySize.widthM/2,offset=Math.max(0,active.bodySize.lengthM/2-radius);
+    const requested={x:active.state.x,z:active.state.z};
+    for(const d of [-offset,0,offset]) {
+      const before: readonly [number,number]=[previous.x+Math.sin(previous.yaw)*d,previous.z+Math.cos(previous.yaw)*d];
+      const after: readonly [number,number]=[requested.x+Math.sin(active.state.yaw)*d,requested.z+Math.cos(active.state.yaw)*d];
+      const contact=churchCollision.resolve(before,after,Math.min(previous.y,active.root.position.y),radius);
+      if(contact.blocked) {
+        const total=Math.hypot(after[0]-before[0],after[1]-before[1]);
+        const fraction=total>1e-6?Math.min(1,Math.hypot(contact.x-before[0],contact.z-before[1])/total):0;
+        active.state.x=previous.x+(requested.x-previous.x)*fraction;active.state.z=previous.z+(requested.z-previous.z)*fraction;
+        active.state.yaw=previous.yaw;active.state.speed=0;active.state.lateral=0;active.applyPose();return;
+      }
+    }
+  };
+  const vehiclePoseForChurch = (active:VehicleActor): {x:number;z:number;y:number;yaw:number} => ({x:active.state.x,z:active.state.z,y:active.root.position.y,yaw:active.state.yaw});
+  const stepVehicleInWorld = (active:VehicleActor,dt:number):void=>{
+    const before=vehiclePoseForChurch(active);active.step(dt);guardChurchVehicle(active,before);
+  };
+
   const stepSimulation = (dt: number): void => {
     // La F se consume ACÁ. El personaje expone `toggleVehicle()` y el control expone
     // `consumeToggle()`, pero si el loop no los une, nadie los une: la tecla levanta el
@@ -1385,8 +1420,15 @@ async function bootstrap(): Promise<void> {
     if (player && controlsForPlayer?.consumeToggle()) player.toggleVehicle();
 
     const active = activeVehicle();
+    const previousVehicle=active?vehiclePoseForChurch(active):null;
+    const previousPlayer=player?.telemetry();
     if (player) {
       player.step(dt);
+      if(churchCollision&&previousPlayer?.mode==='on-foot'&&player.mode==='on-foot'){
+        const current=player.telemetry();
+        const contact=churchCollision.resolve([previousPlayer.x,previousPlayer.z],[current.x,current.z],Math.min(previousPlayer.y,current.y),.3);
+        if(contact.blocked)player.teleport(contact.x,contact.z,current.yawDeg*Math.PI/180);
+      }
       // Bajarse con el 4x4 en movimiento NO lo congela: sigue rodando sin input y
       // frena solo. Congelado, volver a subir devolvía intacta la velocidad guardada
       // — o sea, salir del coche era un freno instantáneo y entrar, un teletransporte.
@@ -1396,6 +1438,8 @@ async function bootstrap(): Promise<void> {
     } else if (active) {
       active.step(dt);
     }
+
+    if(active&&previousVehicle)guardChurchVehicle(active,previousVehicle);
 
     // Reglas del agua (AGUA §5): post-paso, con el mundo ya avanzado. El `dt` se
     // topa como el de la misión: un frame largo no puede hundir de un golpe.
@@ -1427,7 +1471,7 @@ async function bootstrap(): Promise<void> {
     //  3. El jugador, que resuelve a pie o conduciendo.
     if (!manualStep) {
       if (manualInput && active) {
-        active.step(dt);
+        stepVehicleInWorld(active,dt);
         reglasAgua(Math.min(dt, 0.1));
       } else if (player || active) stepSimulation(dt);
     }
@@ -1579,7 +1623,7 @@ async function bootstrap(): Promise<void> {
         step: (seconds: number, dt = 1 / 60) => {
           manualStep = true;
           const steps = Math.max(1, Math.round(seconds / dt));
-          for (let i = 0; i < steps; i++) vehicleRef!.current.step(dt);
+          for (let i = 0; i < steps; i++) stepVehicleInWorld(vehicleRef!.current,dt);
         },
         reset: () => resetToStart(),
       }
@@ -1626,7 +1670,7 @@ async function bootstrap(): Promise<void> {
           calado: () => caladoAgua,
         }
       : null,
-    village: villageStats ? { stats: () => villageStats! } : null,
+    village: villageStats ? { stats: () => villageStats!, surfaceAt:(x:number,z:number)=>villageSurface?.sampleAt(x,z) ?? landmarks?.plazaSurface?.sampleAt(x,z) ?? null, blockedAt:(x:number,z:number,y:number,radius=.3)=>churchCollision?.blockedAt(x,z,y,radius) ?? false } : null,
     villageNpcs: villageNpcs ? { stats: () => villageNpcs!.stats } : null,
     vegetation: vegetation ? { stats: () => vegetation!.stats } : null,
     player: player
@@ -1686,6 +1730,7 @@ async function bootstrap(): Promise<void> {
     qualityControl?.removeEventListener('change', changeQuality);
     settingsPanel?.removeEventListener('keydown', settingsKeyDown);
     water?.dispose();
+    disposeVillage?.();
     landmarks?.dispose();
     villageNpcs?.dispose();
     vegetation?.dispose();

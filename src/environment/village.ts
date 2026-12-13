@@ -36,11 +36,16 @@ import '@babylonjs/loaders/glTF';
 import type { Scene } from '@babylonjs/core/scene';
 import type { WorldTerrain } from '../terrain';
 import { gridExtent } from '../heightfield';
+import { createRenderedRoadSurface, type RoadSurfaceSampler } from '../world/road-surface';
+import { createChurchTerrace, CHURCH_BUILDING_ID, CHURCH_RETAINING_WALL_ID, type ChurchTerrace } from './church-terrace';
+import { createChurchPrecinct, CHURCH_LOW_HOUSES } from './church-precinct';
+import { renderChurchPrecinct } from './church-precinct-renderer';
+import { createChurchCollision } from './church-collision';
 import { buildingRoofTint, buildingTint } from './building-tint';
 import { selectRoofShape } from './roof-shape';
 import { constrainEaveOverhang, VILLAGE_DETAIL_RADIUS_M } from './roof-clearance';
 import { nearestFacadeRoutePoint, selectVillageFacadeKit, type FacadeRoutePoint } from './village-facade-kits';
-import { VILLAGE_PILOT_HOUSES, type VillagePilotHouseStyle } from './village-pilot';
+import { VILLAGE_LANDMARK_STYLES, VILLAGE_PILOT_HOUSES, type VillagePilotHouseStyle } from './village-pilot';
 
 /* ------------------------------------------------------------------------- *
  * Contrato (lo consumen main.ts cuando el orquestador integre las capas)
@@ -72,12 +77,16 @@ export interface VillageStats {
 
 export interface Village {
   readonly stats: VillageStats;
+  readonly surface: RoadSurfaceSampler | null;
+  readonly collision: ReturnType<typeof createChurchCollision> | null;
   dispose(): void;
 }
 
 export interface LoadVillageOptions {
   /** URL de los datos. Por defecto `/village/buildings.json`. */
   readonly url?: string;
+  /** Final road contact heights, for local frontage platforms only. */
+  readonly roadHeightAt?: (x: number, z: number) => number;
   /** GLB del piloto. */
   readonly pilotAssetUrl?: string;
   /** Edificios sustituidos por hitos externos que se cargaron correctamente. */
@@ -575,12 +584,16 @@ function pushVertex(g: GroupBuffers, x: number, y: number, z: number, nx: number
   return index;
 }
 
-function tintVertices(g: GroupBuffers, firstVertex: number, tint: readonly [number, number, number]): void {
-  for (let i = firstVertex * 4; i < g.colors.length; i += 4) {
+function tintVertexRange(g: GroupBuffers, firstVertex: number, endVertex: number, tint: readonly [number, number, number]): void {
+  for (let i = firstVertex * 4; i < endVertex * 4; i += 4) {
     g.colors[i] = tint[0];
     g.colors[i + 1] = tint[1];
     g.colors[i + 2] = tint[2];
   }
+}
+
+function tintVertices(g: GroupBuffers, firstVertex: number, tint: readonly [number, number, number]): void {
+  tintVertexRange(g, firstVertex, g.positions.length / 3, tint);
 }
 
 function pushTri(g: GroupBuffers, a: number, b: number, c: number): void {
@@ -762,8 +775,10 @@ function buildStreetFurniture(ctx: BuildContext): number {
   const postes: { x: number; z: number; y: number; nx: number; nz: number }[] = [];
   let tramo: typeof muestras = [];
   // Se postea por DISTANCIA acumulada, no por índice: las muestras vienen a 1 m en las
-  // vías con perfil de recorte y a 2,5 m en el resto.
-  const PASO_POSTE_M = 28;
+  // vías con perfil de recorte y a 2,5 m en el resto. El spawn queda libre de postes
+  // para que la silueta de la calle y el coche no arranquen tapados por un poste cercano.
+  const PASO_POSTE_M = 36;
+  const DESPEJE_SPAWN_M = 24;
   const cerrarTramo = (): void => {
     let acumulado = PASO_POSTE_M * 0.5;
     let anterior: (typeof tramo)[number] | null = null;
@@ -773,12 +788,14 @@ function buildStreetFurniture(ctx: BuildContext): number {
       anterior = muestra;
       if (acumulado < PASO_POSTE_M) continue;
       acumulado = 0;
-      const lado = indice++ % 2 === 0 ? 1 : -1;
+      const byChurch=muestra.x>3080&&muestra.x<3100&&muestra.z>3945&&muestra.z<4015;
+      const lado = byChurch ? (muestra.dz! < 0 ? 1 : -1) : indice++ % 2 === 0 ? 1 : -1;
       const nx = -muestra.dz! * lado;
       const nz = muestra.dx! * lado;
-      const lateral = Math.max(3.4, muestra.radiusM - 1.2);
+      const lateral = byChurch ? 5.05 : Math.max(3.4, muestra.radiusM - 1.2);
       const x = muestra.x + nx * lateral;
       const z = muestra.z + nz * lateral;
+      if (ctx.detail && Math.hypot(x - ctx.detail.x, z - ctx.detail.z) < DESPEJE_SPAWN_M) continue;
       postes.push({ x, z, y: ctx.heightAt(x, z), nx, nz });
     }
     tramo = [];
@@ -793,6 +810,7 @@ function buildStreetFurniture(ctx: BuildContext): number {
   const ALTO_POSTE_M = 7.4;
   const ALTURAS_CABLE_M = [6.9, 6.45];
   const FLECHA_M = 0.45;
+  const MAX_TRAMO_CABLE_M = PASO_POSTE_M + 14;
   for (const poste of postes) {
     pushCaja(ctx.shutters, poste.x, poste.z, poste.y - 0.4, 0.18, 0.18, ALTO_POSTE_M, 0);
     // Travesaño perpendicular a la calle, en el extremo del poste.
@@ -811,13 +829,14 @@ function buildStreetFurniture(ctx: BuildContext): number {
     const a = postes[i - 1]!;
     const b = postes[i]!;
     const span = Math.hypot(b.x - a.x, b.z - a.z);
-    if (span > 40) continue;
+    if (span > MAX_TRAMO_CABLE_M) continue;
     for (const altura of ALTURAS_CABLE_M) {
       const pasos = 3;
+      const flecha = FLECHA_M * (span / PASO_POSTE_M) ** 2;
       for (let k = 0; k < pasos; k++) {
         const t0 = k / pasos;
         const t1 = (k + 1) / pasos;
-        const caida = (t: number): number => Math.sin(Math.PI * t) * FLECHA_M;
+        const caida = (t: number): number => Math.sin(Math.PI * t) * flecha;
         const y0 = a.y + altura + (b.y + altura - (a.y + altura)) * t0 - caida(t0);
         const y1 = a.y + altura + (b.y + altura - (a.y + altura)) * t1 - caida(t1);
         pushAlambre(
@@ -928,6 +947,8 @@ interface BuildContext {
 function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean, facadeFocus: FacadeRoutePoint | null): void {
   const points = building.footprint;
   const n = points.length;
+  const landmarkStyle = VILLAGE_LANDMARK_STYLES[building.id];
+  const pilotStyle = VILLAGE_PILOT_HOUSES[building.id] ?? landmarkStyle ?? (detailed ? selectVillageFacadeKit(building.id) : undefined);
 
   // LA base: minimo terrain.heightAt del footprint. De ahi el faldon hacia abajo
   // y la altura del edificio hacia arriba. Nada de y precalculada en el JSON.
@@ -937,10 +958,11 @@ function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean,
     if (y < minY) minY = y;
   }
   const baseY = minY - FALDON_M;
-  const topY = minY + building.heightM;
+  const topY = minY + (landmarkStyle?.wallHeightM ?? building.heightM);
 
-  const body = ctx.bodies[building.materialKind];
-  const roof = ctx.roofs[building.roofKind];
+  const body = ctx.bodies[landmarkStyle?.facadeMaterialKind ?? building.materialKind];
+  const roofKind = landmarkStyle?.roofKind ?? building.roofKind;
+  const roof = ctx.roofs[roofKind];
   const bodyFirstVertex = body.positions.length / 3;
   const roofFirstVertex = roof.positions.length / 3;
   const roofTint = buildingRoofTint(building.id);
@@ -958,7 +980,7 @@ function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean,
   // plano, de modo que es segura tambien en plantas no convexas; solo se limita
   // el tamano para que un unico faldon no cruce un edificio complejo.
   const safeShed = n <= 16 && areaM2 <= 1000;
-  const shape = selectRoofShape({
+  const shape = landmarkStyle?.roofShape ?? selectRoofShape({
     elongated,
     hipAllowed: safeHip,
     shedAllowed: safeShed,
@@ -1019,7 +1041,18 @@ function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean,
     const topB = roofY[j]!;
 
     // Muro: de la base (min del terreno - faldon) hasta la linea de tejado.
-    pushWallStrip(body, a[0], a[1], b[0], b[1], baseY, topA, topB, edgeNx, edgeNz);
+    const facadeBands = landmarkStyle?.facadeBands;
+    if (facadeBands) {
+      const splitY = Math.min(minY + facadeBands.lowerHeightM, Math.min(topA, topB) - 0.1);
+      const lowerStart = body.positions.length / 3;
+      pushWallStrip(body, a[0], a[1], b[0], b[1], baseY, splitY, splitY, edgeNx, edgeNz);
+      tintVertexRange(body, lowerStart, body.positions.length / 3, facadeBands.lowerTint);
+      const upperStart = body.positions.length / 3;
+      pushWallStrip(body, a[0], a[1], b[0], b[1], splitY, topA, topB, edgeNx, edgeNz);
+      tintVertexRange(body, upperStart, body.positions.length / 3, (landmarkStyle?.facadeTint ?? buildingTint(building.id)));
+    } else {
+      pushWallStrip(body, a[0], a[1], b[0], b[1], baseY, topA, topB, edgeNx, edgeNz);
+    }
 
     if (shape === 'flat' || shape === 'shed') continue;
 
@@ -1033,7 +1066,9 @@ function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean,
       if (isEndEdge) {
         // Hastial: el triangulo vertical cierra el techo por los extremos y lleva
         // la normal del muro, porque es continuation de la pared.
+        const gableWallStart = body.positions.length / 3;
         pushWallTriangle(body, a[0], topA, a[1], b[0], topB, b[1], ridgeX, ridgeY, ridgeZ, edgeNx, edgeNz);
+        if (facadeBands) tintVertexRange(body, gableWallStart, body.positions.length / 3, (landmarkStyle?.facadeTint ?? buildingTint(building.id)));
       } else {
         // Dos aguas: cuadrilatero desde el alero hasta la cumbrera.
         const rA = [axis.c[0] + axis.u[0] * projU[i]!, ridgeY, axis.c[1] + axis.u[1] * projU[i]!] as const;
@@ -1058,7 +1093,7 @@ function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean,
     pushRoofTriangle(roof, pa, rB, rA, axis.c);
   }
 
-  tintVertices(body, bodyFirstVertex, buildingTint(building.id));
+  if (!landmarkStyle?.facadeBands) tintVertices(body, bodyFirstVertex, (landmarkStyle?.facadeTint ?? buildingTint(building.id)));
 
   if (shape === 'flat' || shape === 'shed') {
     // Tejado plano o faldon unico: tapa el poligono completo a la altura de cada
@@ -1080,8 +1115,7 @@ function buildBuilding(ctx: BuildContext, building: Building, detailed: boolean,
 
   tintVertices(roof, roofFirstVertex, roofTint);
 
-  const pilotStyle = VILLAGE_PILOT_HOUSES[building.id] ?? (detailed ? selectVillageFacadeKit(building.id) : undefined);
-  if (detailed && pilotStyle?.tileCourses && gable && building.roofKind === 'teja') {
+  if (detailed && pilotStyle?.tileCourses && gable && roofKind === 'teja') {
     buildRoofTileCourses(roof, points, axis, topY, rise, roofTint);
   }
 
@@ -1338,7 +1372,7 @@ function buildFacadeDetails(ctx: BuildContext, points: readonly V2[], detailCtx:
       WINDOW_TRIM_OUT_M, main.len - edgeWidthM, main.len - 0.03, baseY, topEnd);
   }
   if (main) {
-    const doorWidth = porton ? PORTON_WIDTH_M : DOOR_WIDTH_M;
+    const doorWidth = porton ? pilotStyle?.portonWidthM ?? PORTON_WIDTH_M : DOOR_WIDTH_M;
     const minDoorCenter = Math.min(main.len / 2, doorWidth / 2 + 0.08);
     const maxDoorCenter = Math.max(main.len / 2, main.len - doorWidth / 2 - 0.08);
     const edgeX = (main.bx - main.ax) / main.len;
@@ -1496,7 +1530,7 @@ interface MappedWall {
 }
 
 /** Only OSM barrier lines: no decorative offsets from house footprints. */
-function buildMappedWalls(group: GroupBuffers, walls: readonly MappedWall[], heightAt: (x: number, z: number) => number): number {
+function buildMappedWalls(group: GroupBuffers, walls: readonly MappedWall[], heightAt: (x: number, z: number) => number, churchTerrace: ChurchTerrace | null): number {
   for (const wall of walls) {
     const halfWidth = wall.widthM / 2;
     const left: V2[] = [];
@@ -1541,13 +1575,22 @@ function buildMappedWalls(group: GroupBuffers, walls: readonly MappedWall[], hei
       const steps = Math.max(1, Math.ceil(length / 2));
       for (let step = 0; step < steps; step++) {
         const interpolate = (from: V2, to: V2, t: number): V2 => [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
-        const leftStart = interpolate(left[segment - 1]!, left[segment]!, step / steps);
-        const leftEnd = interpolate(left[segment - 1]!, left[segment]!, (step + 1) / steps);
-        const rightStart = interpolate(right[segment - 1]!, right[segment]!, step / steps);
-        const rightEnd = interpolate(right[segment - 1]!, right[segment]!, (step + 1) / steps);
+        let startFraction=step/steps,endFraction=(step+1)/steps;
+        if(wall.id===CHURCH_RETAINING_WALL_ID&&churchTerrace){
+          const firstZ=churchTerrace.rows[0]!.right[1],lastZ=churchTerrace.rows[churchTerrace.rows.length-1]!.right[1];
+          const z0=a[1]+(b[1]-a[1])*startFraction,z1=a[1]+(b[1]-a[1])*endFraction;
+          if(z0>=firstZ&&z1<=lastZ)continue;
+          if(z0<firstZ&&z1>firstZ)endFraction=(firstZ-a[1])/(b[1]-a[1]);
+          if(z0<lastZ&&z1>lastZ)startFraction=(lastZ-a[1])/(b[1]-a[1]);
+        }
+        const leftStart = interpolate(left[segment - 1]!, left[segment]!, startFraction);
+        const leftEnd = interpolate(left[segment - 1]!, left[segment]!, endFraction);
+        const rightStart = interpolate(right[segment - 1]!, right[segment]!, startFraction);
+        const rightEnd = interpolate(right[segment - 1]!, right[segment]!, endFraction);
         const corners: V2[] = [leftStart, leftEnd, rightEnd, rightStart];
         const bases = corners.map(([x,z])=>heightAt(x,z)-0.2);
-        const tops = bases.map(y=>y+wall.heightM+0.12);
+        const tops = corners.map(([x,z], i) => Math.max(bases[i]! + wall.heightM + 0.12,
+          wall.id === CHURCH_RETAINING_WALL_ID && churchTerrace ? churchTerrace.wallTopAt(x,z) : -Infinity));
         for (let i=0;i<4;i++) {
           const j=(i+1)%4,p=corners[i]!,q=corners[j]!;
           const sideLength = Math.hypot(q[0]-p[0], q[1]-p[1]);
@@ -1812,8 +1855,10 @@ export async function loadVillage(
     const nearSpawn = ctx.detail !== null && distanceToPolygon(building.footprint, ctx.detail.x, ctx.detail.z) <= ctx.detail.radiusM;
     const frontage = options.facadeRoute ? nearestFacadeRoutePoint(building.footprint, options.facadeRoute.points) : null;
     const nearRoute = frontage !== null && frontage.distanceM <= (options.facadeRoute?.radiusM ?? 0);
-    const detailed = nearSpawn || nearRoute;
-    if (!loadedPilotIds.has(building.id)) buildBuilding(ctx, building, detailed, nearRoute ? frontage : nearSpawn ? ctx.detail : null);
+    const landmarkStyle = VILLAGE_LANDMARK_STYLES[building.id];
+    const detailed = nearSpawn || nearRoute || landmarkStyle?.forceDetail === true;
+    const focus = nearRoute ? frontage : nearSpawn ? ctx.detail : landmarkStyle?.facadeFocus ?? null;
+    if (!loadedPilotIds.has(building.id) && !(options.omitBuildingIds?.has(CHURCH_BUILDING_ID) && CHURCH_LOW_HOUSES.includes(building.id as typeof CHURCH_LOW_HOUSES[number]))) buildBuilding(ctx, building, detailed, focus);
     if (detailed) detailedBuildings++;
     footprintAreaM2 += Math.abs(signedArea(building.footprint));
     tallestM = Math.max(tallestM, building.heightM);
@@ -1829,12 +1874,30 @@ export async function loadVillage(
     !Array.isArray(wall.points) || wall.points.length < 2 || wall.points.some(point => point.length !== 2 || !point.every(Number.isFinite)))) {
     throw new Error('pueblo: invalid mapped wall geometry');
   }
-  const courtyardWalls = buildMappedWalls(plinths, wallData.walls, heightAt);
+  const church = buildings.find(building => building.id === CHURCH_BUILDING_ID);
+  const churchWall = wallData.walls.find(wall => wall.id === CHURCH_RETAINING_WALL_ID);
+  const churchTerrace = options.omitBuildingIds?.has(CHURCH_BUILDING_ID) && church && churchWall
+    ? createChurchTerrace(church.footprint, churchWall.points, churchWall.widthM, heightAt) : null;
+  let villageSurface: RoadSurfaceSampler | null = null;
+  const precinct = churchTerrace ? createChurchPrecinct(heightAt,options.roadHeightAt ?? heightAt,churchTerrace,buildings) : null;
+  const precinctRender = precinct ? renderChurchPrecinct(scene,precinct) : null;
+  const collision = precinct ? createChurchCollision(precinct) : null;
+  if(precinct) for(const id of CHURCH_LOW_HOUSES) {
+    const house=buildings.find(b=>b.id===id)!;
+    const houseCtx={...ctx,heightAt:()=>precinct.houseBases.get(id)!};
+    buildBuilding(houseCtx,house,true,VILLAGE_LANDMARK_STYLES[id]?.facadeFocus ?? null);
+  }
+  if (precinct) {
+    const paving=precinct.paving;
+    villageSurface = createRenderedRoadSurface(terrain, [{ class: 'PATH', positions:paving.positions, indices:paving.indices, roles: new Uint8Array(paving.positions.length/3) }]);
+  }
+  const courtyardWalls = buildMappedWalls(plinths, wallData.walls, heightAt, churchTerrace);
 
   const materials: PBRMaterial[] = [];
   const surfaceCache: FacadeSurfaceCache = new Map();
   const meshes: Mesh[] = [];
   let triangles = 0;
+  if(precinctRender) for(const mesh of precinctRender.meshes) {meshes.push(mesh);triangles+=mesh.getTotalIndices()/3;}
   if (pilotContainer) {
     for (const mesh of pilotContainer.meshes) {
       if (!(mesh instanceof Mesh) || mesh.getTotalVertices() === 0) continue;
@@ -1904,9 +1967,12 @@ export async function loadVillage(
 
   return {
     stats,
+    surface: villageSurface,
+    collision,
     dispose: () => {
       pilotContainer?.dispose();
-      for (const mesh of meshes) mesh.dispose();
+      precinctRender?.dispose();
+      for (const mesh of meshes) if(!mesh.isDisposed()) mesh.dispose();
       for (const material of materials) material.dispose();
       for (const textures of surfaceCache.values()) for (const texture of textures) texture.dispose();
       surfaceCache.clear();

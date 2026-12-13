@@ -18,7 +18,7 @@
         "source": "type-derived from four floors; not a LiDAR measurement"
       },
       "footprintSource": "public/village/buildings.json",
-      "reconstruction": "stylized low-poly approximation; no surveyed interior",
+      "reconstruction": "stylized low-poly approximation authored by MeshBatch in build_focal_sites.py and exported headlessly; no surveyed architectural record",
       "photoReference": {
         "title": "Villafranca Montes de Oca-02-Santiago Apostol-1996-gje.jpg",
         "author": "Gerd Eichmann",
@@ -33,14 +33,15 @@
         "use": "plan and roof form only"
       },
       "userPhotoReference": {
-        "file": "fotos/Iglesia_plaza.jpg",
+        "file": "/home/ubuntu/mission-bridge/references/montes-de-oca-offroad/villafranca/iglesia-trasera.jpg",
         "providedBy": "user",
         "author": null,
         "license": null,
         "captureDate": null,
-        "use": "visual reference for stylized tower proportion, belfry openings, clock, cupola and plaza details; no pixels included"
+        "use": "rear elevation visual reference only; no photo pixels included"
       },
-      "towerHeightNote": "The shaft, clock, belfry, cupola and cross form an approximately 22 m model silhouette, extended to match the proportions in the user-provided photo; no verified vertical measurement."
+      "towerHeightNote": "The shaft, clock, belfry, cupola and cross form an approximately 22 m model silhouette, extended to match the proportions in the user-provided photo; no verified vertical measurement.",
+      "tooling": "scripts/environment/build_church_headless.py; Python standard library; no Blender installation required"
     },
     "plaza": {
       "name": "La Plaza",
@@ -119,28 +120,33 @@
   "assets": {
     "church": {
       "glb": "public/village/focal-sites/church.glb",
-      "blend": "assets/environment/focal-sites/focal-sites.blend",
+      "blend": null,
       "anchorWorldXZ": [
         3067.357,
         3976.874
       ],
-      "bytes": 89792,
-      "sha256": "e5a5d9273b6d0c5d23905914d9f5bbca435560468111cc607445a57c6a5f1c3f",
+      "bytes": 147924,
+      "sha256": "5915994965adb3e51200ec3dce1dbf28d990b99bcf0dc2d44932c45f407b2d4b",
       "verticalExtentM": 22.04,
-      "triangles": 1326,
+      "triangles": 3390,
       "meshes": 1,
       "osmWayIds": [
         90614388
       ],
       "features": [
-        "cross gable roof",
+        "OSM 90614388 footprint",
+        "cross gable roofs with continuous ceramic eaves",
+        "belfry",
         "extended tower shaft above nave ridge",
-        "bell tower belfry openings",
         "clock face high on shaft",
-        "octagonal cupola and cross"
+        "higher eastern sanctuary and stepped nave bodies",
+        "stone corner piers",
+        "high rectangular east-side window",
+        "existing approximately 22 m tower silhouette; not surveyed"
       ],
-      "reconstruction": "stylized approximation",
-      "rasterTextures": 0
+      "reconstruction": "stylized approximation; headless export from shared MeshBatch source",
+      "rasterTextures": 0,
+      "authoringSource": "scripts/environment/build_focal_sites.py::make_church (shared MeshBatch geometry; .blend intentionally not regenerated)"
     },
     "plaza": {
       "glb": "public/village/focal-sites/plaza.glb",

@@ -12,6 +12,8 @@ import type { Scene } from '@babylonjs/core/scene';
 import {
   calculateTriangleTerrainLift,
   levelRoadProfile,
+  roadProfileFillWeight,
+  roadFlattenedHeight,
   parseSpeedLimitKph,
   ROAD_CLEARANCE_SAMPLES,
   ROAD_SURFACE_CLEARANCE_M,
@@ -129,6 +131,8 @@ const ROLE_SKIRT = 1;
 const ROLE_BRIDGE = 2;
 /** Señal vertical en el buffer ROAD: no se incluye en auditorías del pavimento. */
 const ROLE_SIGN = 3;
+/** Local repainted N-120 overlays follow the final pavement and do not support wheels. */
+const ROLE_PAINT = 4;
 
 /* ------------------------------------------------------------------------- *
  * Parseo defensivo de `roads.json`
@@ -382,6 +386,13 @@ function buildRoad(
       { radiusM: 20, maxFillM: 0.6, transitionM: 18 },
     )
     : null;
+  if (smoothProfile) {
+    for (let i = 0; i < stations.length; i++) {
+      const station = stations[i]!;
+      const raw = terrain.heightAt(station.x, station.z);
+      smoothProfile[i] = raw + (smoothProfile[i]! - raw) * roadProfileFillWeight(road.id, station.z);
+    }
+  }
 
   /**
    * Límites laterales por estación. Sin perfil devuelve la calzada `width/2` y
@@ -458,11 +469,10 @@ function buildRoad(
       if (road.bridge) return startY + (endY - startY) * bridgeT + offset;
       const terrainY = terrain.heightAt(px, pz);
       if (isRoadClass) {
-        const flattenedY = terrainY + DRAPING.roadFlattenLerp * (centerY - terrainY);
         // A lateral bank can be higher than the centreline. Never bury the
         // asphalt below that bank; the extra cross-sections let the shoulder
         // meet this protected surface without green terrain cutting through.
-        return Math.max(terrainY, flattenedY) + offset;
+        return roadFlattenedHeight(road.id, station.z, terrainY, centerY, DRAPING.roadFlattenLerp) + offset;
       }
       return terrainY + offset;
     };
@@ -557,14 +567,14 @@ function buildRoad(
         const x = station.x + nx * fraction * sideHalf;
         const z = station.z + nz * fraction * sideHalf;
         const groundY = terrain.heightAt(x, z);
-        const flattenedY = groundY + DRAPING.roadFlattenLerp * (centerY - groundY);
-        const y = Math.max(groundY, flattenedY) + offset + 0.025;
+        const y = roadFlattenedHeight(road.id, station.z, groundY, centerY, DRAPING.roadFlattenLerp) + offset + 0.025;
         const tint: readonly [number, number, number] = [
           1 + (color[0] - 1) * strength,
           1 + (color[1] - 1) * strength,
           1 + (color[2] - 1) * strength,
         ];
-        pushVertex(x, y, z, terrain.normalAt(x, z, scratch), ROLE_PAVEMENT, tint);
+        const role = roadProfileFillWeight(road.id, station.z) < 1 ? ROLE_PAINT : ROLE_PAVEMENT;
+        pushVertex(x, y, z, terrain.normalAt(x, z, scratch), role, tint);
       }
     }
     quad(first, first + 1, first + 3, first + 2);
@@ -976,6 +986,38 @@ export async function loadRoadNetwork(
     TRACK: toTyped(buffers.TRACK),
     PATH: toTyped(buffers.PATH),
   };
+  const renderedSurface = createRenderedRoadSurface(surface, CLASSES.map((cls) => ({ class: cls, ...typed[cls], stations: buffers[cls].stations })));
+  // The final clearance pass can raise a broad asphalt facet more than a
+  // narrow stripe. Ground the locally repainted vertices on that actual facet,
+  // rather than separately re-deriving its height from the terrain.
+  {
+    const data = typed.ROAD;
+    const paintVertices: number[] = [];
+    let minX=Infinity, maxX=-Infinity, minZ=Infinity, maxZ=-Infinity;
+    for (let v=0; v<data.roles.length; v++) if (data.roles[v] === ROLE_PAINT) {
+      paintVertices.push(v);
+      minX=Math.min(minX,data.positions[v*3]!); maxX=Math.max(maxX,data.positions[v*3]!);
+      minZ=Math.min(minZ,data.positions[v*3+2]!); maxZ=Math.max(maxZ,data.positions[v*3+2]!);
+    }
+    if (paintVertices.length) {
+      const localIndices: number[] = [];
+      for (let i=0; i<data.indices.length; i+=3) {
+        const vertices=[data.indices[i]!,data.indices[i+1]!,data.indices[i+2]!];
+        const xs=vertices.map(v=>data.positions[v*3]!), zs=vertices.map(v=>data.positions[v*3+2]!);
+        if (Math.max(...xs) < minX-1 || Math.min(...xs) > maxX+1 || Math.max(...zs) < minZ-1 || Math.min(...zs) > maxZ+1) continue;
+        localIndices.push(...vertices);
+      }
+      // Rendering must also follow steep shoulder facets that the driving
+      // sampler deliberately rejects. This small temporary index covers only
+      // the repainted section; vehicle support retains its normal limits.
+      const paintSurface = createRenderedRoadSurface(surface, [{ class:'ROAD', ...data, indices:localIndices }], {includeSteepFaces:true});
+      for (const v of paintVertices) {
+        const support = paintSurface.sampleAt(data.positions[v*3]!,data.positions[v*3+2]!);
+        if (!support) throw new Error('N-120: painted stripe has no pavement support');
+        data.positions[v*3+1] = support.height + 0.025;
+      }
+    }
+  }
 
   const materials: Record<RoadClass, PBRMaterial> = {
     ROAD: createMaterial(scene, MATERIALS.ROAD),
@@ -1120,7 +1162,7 @@ export async function loadRoadNetwork(
 
   return {
     meshes,
-    surface: createRenderedRoadSurface(surface, CLASSES.map((cls) => ({ class: cls, ...typed[cls], stations: buffers[cls].stations }))),
+    surface: renderedSurface,
     stats,
     gradingTriangles: () => {
       const triangles: number[] = [];

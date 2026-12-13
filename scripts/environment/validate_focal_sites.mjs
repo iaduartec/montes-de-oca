@@ -7,6 +7,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+await import('./validate_church_terrace.mjs');
+await import('./validate_church_precinct.mjs');
+await import('./test_church_materials.mjs');
 const source = JSON.parse(readFileSync(resolve(root, 'assets/environment/focal-sites/sites.json'), 'utf8'));
 const roads = JSON.parse(readFileSync(resolve(root, 'public/roads/roads.json'), 'utf8')).roads;
 const buildings = JSON.parse(readFileSync(resolve(root, 'public/village/buildings.json'), 'utf8')).buildings;
@@ -76,6 +79,12 @@ assert.ok(patioNearestBuilding >= 3, 'approximate forecourt must clear mapped bu
 const manifestPath = resolve(root, 'public/village/focal-sites/manifest.json');
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 const runtimeLoader = readFileSync(resolve(root, 'src/environment/village-landmarks.ts'), 'utf8');
+const churchSurfaceStart = runtimeLoader.indexOf("asset.name === 'iglesia'");
+assert.ok(churchSurfaceStart >= 0, 'church landmark needs an explicit facade-surface path');
+const churchSurfaceCode = runtimeLoader.slice(churchSurfaceStart, runtimeLoader.indexOf('container.addAllToScene()', churchSurfaceStart));
+assert.match(churchSurfaceCode, /VertexBuffer\.UVKind/, 'church facade material needs projected UVs');
+assert.match(churchSurfaceCode, /createChurchMaterials/, 'church stone must use its private shared PBR material set');
+assert.match(churchSurfaceCode,/SubMesh/,'church must keep surface groups within one GLB mesh');
 assert.match(manifest.reconstruction, /stylized approximation/);
 assert.ok(manifest.assets.church && manifest.assets.plaza, 'church and plaza GLBs are required');
 assert.match(manifest.assets.church.features.join(' '), /cross gable/i);

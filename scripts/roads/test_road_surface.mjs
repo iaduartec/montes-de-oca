@@ -21,6 +21,9 @@ try {
     const steep = { ...band, stations: [{ x: 0, z: 0, dx: 1, dz: 0 }, { x: 10, z: 0, dx: 1, dz: 0 }] };
     const banked = createRenderedRoadSurface(terrain, [steep]).sampleAt(2, 3);
     assert.ok(Math.abs(banked.crossSlope) <= .080001, 'ROAD driving bank is capped at 8%');
+    const steepShoulder = { ...band, positions: [0,0,0, 1,1,0, 0,0,1] };
+    assert.equal(createRenderedRoadSurface(terrain, [steepShoulder]).sampleAt(.2,.2), null, 'wheel support continues to reject steep shoulder faces');
+    assert.ok(Math.abs(createRenderedRoadSurface(terrain, [steepShoulder], {includeSteepFaces:true}).sampleAt(.2,.2).height-.2)<1e-12, 'paint can follow the actual steep face without changing driving support');
     console.log('PASS road surface: real triangle contact, skirts/paint excluded, bridge metadata');
 }
 finally {

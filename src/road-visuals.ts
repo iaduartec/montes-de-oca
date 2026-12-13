@@ -35,6 +35,21 @@ export function roadVertexHue(classValue: RoadSurfaceClass, x: number, z: number
 /** Holgura adicional contra el DEM para impedir destellos de terreno sobre calzada. */
 export const ROAD_SURFACE_CLEARANCE_M = 0.12;
 
+/** Keep the mapped N-120 grade beside Santiago: the raised pedestrian access
+ * owns the terrace, while the carriageway needs no additional profile fill.
+ * Fade back to the usual smoothing beyond this bounded village section.
+ */
+export function roadProfileFillWeight(roadId: string, z: number): number {
+  if (roadId !== '34075414') return 1;
+  const t = Math.max(0, Math.min(1, Math.max(3945 - z, z - 4000) / 18));
+  return t * t * (3 - 2 * t);
+}
+
+/** Pavement and painted stripes share the same protected cross-section. */
+export function roadFlattenedHeight(roadId: string, z: number, terrainY: number, centerY: number, flattenLerp: number): number {
+  return Math.max(terrainY, terrainY + flattenLerp * roadProfileFillWeight(roadId, z) * (centerY - terrainY));
+}
+
 /** Malla baricéntrica 4×: incluye 15 puntos repartidos por el triángulo. */
 export const ROAD_CLEARANCE_SAMPLES: readonly (readonly [number, number, number])[] = (() => {
   const samples: [number, number, number][] = [];

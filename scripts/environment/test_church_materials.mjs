@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import ts from 'typescript';
+import {NullEngine} from '@babylonjs/core/Engines/nullEngine.js';
+import {Scene} from '@babylonjs/core/scene.js';
+import {PBRMaterial} from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
+const uri=path=>{
+ const output=ts.transpileModule(readFileSync(path,'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+ const code=output.replace(/from '([^']+)'/g,(whole,spec)=>{
+  const target=spec.startsWith('@babylonjs/')?pathToFileURL(resolve('node_modules',spec+'.js')).href:spec==='./facade-materials'?uri('src/environment/facade-materials.ts'):null;
+  return target?`from ${JSON.stringify(target)}`:whole;
+ });return `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+};
+const {classifyChurchSurface,createChurchMaterials}=await import(uri('src/environment/church-materials.ts'));
+const {renderChurchPrecinct}=await import(uri('src/environment/church-precinct-renderer.ts'));
+for(const c of [[.43,.40,.34],[.53,.49,.42],[.32,.29,.24]])assert.equal(classifyChurchSurface(...c,0),'stone');
+for(const c of [[.26,.075,.034],[.32,.105,.048],[.18,.042,.021]])assert.equal(classifyChurchSurface(...c,.8),'roof');
+assert.equal(classifyChurchSurface(.12,.12,.11,0),'detail');
+const engine=new NullEngine({renderWidth:32,renderHeight:32}),scene=new Scene(engine),source=new PBRMaterial('test:church-source',scene),cache=new Map();
+const set=createChurchMaterials(scene,source,cache);
+assert.ok(set.stone.albedoTexture.gammaSpace);assert.equal(set.stone.bumpTexture.gammaSpace,false);
+assert.equal(set.stone.metallicTexture.gammaSpace,false);assert.ok(set.stone.roughness>=.85);
+const batch={positions:[0,0,0,0,0,1,1,0,1],indices:[0,1,2],colors:[.5,.5,.5,1,.5,.5,.5,1,.5,.5,.5,1]};
+const rendered=renderChurchPrecinct(scene,{paving:batch,stone:batch,props:batch});
+assert.equal(rendered.meshes.length,3,'entire precinct uses three material batches');
+const wall=rendered.meshes.find(m=>m.name==='church:retaining-walls').material;
+assert.equal(wall.albedoTexture,set.stone.albedoTexture,'RawTexture albedo must be shared, not serialized to a blank URL');
+assert.equal(wall.bumpTexture,set.stone.bumpTexture);assert.equal(wall.metallicTexture,set.stone.metallicTexture);
+rendered.dispose();assert.ok(set.stone.albedoTexture.getInternalTexture(),'precinct disposal preserves church-owned maps');
+set.dispose();for(const maps of cache.values())for(const map of maps)map.dispose();source.dispose();scene.dispose();engine.dispose();
+console.log('PASS church PBR: palette groups, gamma, shared RawTextures, three batches and ownership');

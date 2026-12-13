@@ -12,7 +12,9 @@ const source = readFileSync(resolve(root, 'src/environment/village-pilot.ts'), '
 const glbPath = resolve(root, 'public/village', manifest.glb.file);
 const glb = readFileSync(glbPath);
 const ids = manifest.buildings.map((building) => building.osmWayId);
-const styleIds = [...source.matchAll(/^\s*(\d+): \{/gm)].map((match) => Number(match[1]));
+const pilotBlock = source.match(/export const VILLAGE_PILOT_HOUSES\b[\s\S]*?= \{\n([\s\S]*?)^\};/m)?.[1];
+assert.ok(pilotBlock, 'runtime pilot house list is missing');
+const styleIds = [...pilotBlock.matchAll(/^\s*(\d+): \{/gm)].map((match) => Number(match[1]));
 const rawIds = new Set(osm.elements.map((element) => element.id));
 const processedIds = new Set(buildings.buildings.map((building) => building.id));
 

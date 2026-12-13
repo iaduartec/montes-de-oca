@@ -1,7 +1,27 @@
 export type BuildingTint = readonly [number, number, number];
 
-/** Small deterministic RGB multipliers that keep every wall in its material palette. */
+/** Deliberate facade palettes for landmarks whose identity depends on their color. */
+const LANDMARK_TINTS: Readonly<Record<number, BuildingTint>> = {
+  // The adjacent three-storey revoco buildings above Plaza de la Iglesia form
+  // the ochre block visible behind the church in the supplied references.
+  818885703: [1.04, 0.9, 0.68],
+  818885704: [1.04, 0.9, 0.68],
+  // Three-storey retail footprint at the N-120 / BU-703 junction, the strongest
+  // OSM match for El Pájaro's terracotta facade in the supplied photo.
+  818885695: [1.06, 0.72, 0.62],
+  // OSM cafe node 1502047906 falls inside way 818885685; way 818885684 is its
+  // adjacent one-storey annex. Warm stone tint keeps both parts legible together.
+  818885685: [0.98, 0.92, 0.82],
+  818885684: [0.98, 0.92, 0.82],
+  // Mapped consultorio node falls inside public way 479316159; brighten its stone.
+  479316159: [1.3, 1.26, 1.16],
+};
+
+/** Deterministic RGB multipliers; ordinary houses keep subtle palette variation. */
 export function buildingTint(id: number): BuildingTint {
+  const landmarkTint = LANDMARK_TINTS[id];
+  if (landmarkTint) return landmarkTint;
+
   let hash = (id ^ 0x9e3779b9) >>> 0;
   hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b) >>> 0;
   hash = Math.imul(hash ^ (hash >>> 13), 0xc2b2ae35) >>> 0;
